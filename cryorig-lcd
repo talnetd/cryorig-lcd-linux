@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Feed PC stats to the Cryorig AIO LCD (USB 1d6b:0132) on Linux.
+
+Protocol, read from the Windows C-FX app's logs: HTTP-like text messages
+("POST conn 1", "STATE all 1") framed as
+  0x5A | escape(len16_be + payload + checksum) | 0x5A
+where len counts the whole unescaped frame, checksum = sum(len + payload) & 0xFF,
+and 0x5A/0x5B inside are escaped as 5B 01 / 5B 02. Each frame goes out as one
+1024-byte HID output report (report id 0).
+"""
+import glob, json, os, select, sys, time
+
+REPORT = 1024
+
+def find_device():
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            if "HID_ID=0003:00001D6B:00000132" in open(h + "/device/uevent").read():
+                return "/dev/" + os.path.basename(h)
+        except OSError:
+            pass
+    return None
+
+def escape(b):
+    return b.replace(b"\x5b", b"\x5b\x02").replace(b"\x5a", b"\x5b\x01")
+
+def unescape(b):
+    return b.replace(b"\x5b\x01", b"\x5a").replace(b"\x5b\x02", b"\x5b")
+
+def frame(payload):
+    length = (len(payload) + 5).to_bytes(2, "big")
+    check = bytes([(sum(length) + sum(payload)) & 0xFF])
+    return b"\x5a" + escape(length + payload + check) + b"\x5a"
+
+class Screen:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDWR)
+        self.seq = 0
+
+    def close(self):
+        os.close(self.fd)
+
+    def request(self, method, cmd, body=None, timeout=1.0):
+        head = f"{method} {cmd} 1\r\nSeqNumber={self.seq}\r\nDate={int(time.time()*1000)}\r\n"
+        data = b""
+        if body is not None:
+            data = json.dumps(body, separators=(",", ":")).encode()
+            head += f"ContentType=json\r\nContentLength={len(data)}\r\n"
+        self.seq += 1
+        f = frame((head + "\r\n").encode() + data)
+        for i in range(0, len(f), REPORT):  # every frame we send fits one report
+            chunk = f[i:i + REPORT]
+            os.write(self.fd, b"\x00" + chunk + b"\x00" * (REPORT - len(chunk)))
+        return self.read(timeout)
+
+    def read(self, timeout):
+        buf = b""
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], max(0, end - time.time()))
+            if not r:
+                break
+            buf += os.read(self.fd, REPORT + 1)
+            raw = buf.lstrip(b"\x00")
+            if raw.startswith(b"\x5a") and raw.find(b"\x5a", 1) > 0:
+                inner = unescape(raw[1:raw.find(b"\x5a", 1)])
+                text = inner[2:-1].decode("utf-8", "replace")
+                headers, _, body = text.partition("\r\n\r\n")
+                lines = headers.split("\r\n")
+                code = lines[0].split(" ")[1] if " " in lines[0] else lines[0]
+                try:
+                    body = json.loads(body) if body else None
+                except ValueError:
+                    pass
+                return code, body
+        return None, None
+
+def read(path, default=0):
+    try:
+        return open(path).read().strip()
+    except OSError:
+        return default
+
+def hwmon(name, label=None, file="temp1_input"):
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        if read(h + "/name", "") != name:
+            continue
+        if label:
+            for l in glob.glob(h + "/temp*_label"):
+                if read(l, "") == label:
+                    return int(read(l.replace("_label", "_input"), 0)) / 1000
+            continue
+        return int(read(h + "/" + file, 0)) / 1000
+    return 0
+
+class Stats:
+    def __init__(self):
+        self.cpu = None
+        self.net = None
+        self.t = None
+
+    def cpu_load(self):
+        v = list(map(int, read("/proc/stat").splitlines()[0].split()[1:]))
+        idle, total = v[3] + v[4], sum(v)
+        load = 0
+        if self.cpu:
+            dt = total - self.cpu[1]
+            load = round(100 * (1 - (idle - self.cpu[0]) / dt)) if dt else 0
+        self.cpu = (idle, total)
+        return load
+
+    def gpu(self):
+        try:
+            out = os.popen("nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,fan.speed,clocks.gr,power.draw "
+                           "--format=csv,noheader,nounits 2>/dev/null").read().strip().split(",")
+            load, temp, fan, clock, power = [float(x) if x.strip() not in ("", "[N/A]") else 0 for x in out]
+            return {"load": round(load), "temperature": round(temp), "fan": round(fan), "speed": round(clock), "power": round(power), "voltage": 0}
+        except (ValueError, OSError):
+            return {"load": 0, "temperature": 0, "fan": 0, "speed": 0, "power": 0, "voltage": 0}
+
+    def network(self, now):
+        rx = tx = 0
+        for line in read("/proc/net/dev", "").splitlines()[2:]:
+            name, data = line.split(":", 1)
+            if name.strip() == "lo":
+                continue
+            f = data.split()
+            rx += int(f[0]); tx += int(f[8])
+        up = down = 0
+        if self.net and now > self.t:
+            down = round((rx - self.net[0]) / 1024 / (now - self.t))
+            up = round((tx - self.net[1]) / 1024 / (now - self.t))
+        self.net = (rx, tx)
+        return {"upload": max(up, 0), "download": max(down, 0)}
+
+    def snapshot(self):
+        now = time.time()
+        mem = {l.split(":")[0]: int(l.split()[1]) for l in read("/proc/meminfo", "").splitlines()}
+        total, avail = mem["MemTotal"] // 1024, mem["MemAvailable"] // 1024
+        st = os.statvfs("/")
+        dtotal = st.f_blocks * st.f_frsize // 1024**3
+        dused = (st.f_blocks - st.f_bfree) * st.f_frsize // 1024**3
+        cpu_mhz = [float(l.split(":")[1]) for l in read("/proc/cpuinfo", "").splitlines() if l.startswith("cpu MHz")]
+        load = self.cpu_load()
+        data = {
+            "network": self.network(now),
+            "memory": {"total": total, "used": total - avail, "load": round(100 * (total - avail) / total),
+                       "temperature": round(hwmon("spd5118")), "speed": 0},
+            "cpu": {"load": load, "temperature": round(hwmon("k10temp", "Tctl")),
+                    "speedAverage": round(sum(cpu_mhz) / len(cpu_mhz)) if cpu_mhz else 0,
+                    "power": 0, "voltage": 0, "usage": load},
+            "gpu": self.gpu(),
+            "disk": {"total": dtotal, "used": dused, "load": round(100 * dused / dtotal) if dtotal else 0,
+                     "activity": 0, "temperature": round(hwmon("nvme")), "readSpeed": 0, "writeSpeed": 0},
+            "fans": [],
+            "motherboard": {"temperature": 0},
+            "timestamp": int(now * 1000),
+        }
+        self.t = now
+        return data
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+def run(seconds=None):
+    stats = Stats()
+    start = time.time()
+    while seconds is None or time.time() - start < seconds:
+        path = find_device()
+        if not path:
+            time.sleep(5)
+            continue
+        try:
+            s = Screen(path)
+            code, info = s.request("POST", "conn")
+            log("connected", path, code, (info or {}).get("version"))
+            s.request("POST", "power", {"event": "resume"})
+            log("live display", s.request("POST", "realtimeDisplay", {"enable": True})[0])
+            fails = 0
+            while seconds is None or time.time() - start < seconds:
+                code, _ = s.request("STATE", "all", stats.snapshot())
+                fails = 0 if code == "200" else fails + 1
+                if fails >= 5:
+                    raise OSError("screen stopped answering")
+                time.sleep(1)
+            s.close()
+        except OSError as e:
+            log("lost screen:", e)
+            time.sleep(3)
+
+def main():
+    import argparse
+    p = argparse.ArgumentParser(description="Feed PC stats to the Cryorig AIO LCD screen")
+    p.add_argument("--info", action="store_true", help="say hello to the screen and print what it reports")
+    p.add_argument("--stats", action="store_true", help="print the stats that would be sent, then exit")
+    p.add_argument("--seconds", type=float, help="stop after this many seconds (default: run forever)")
+    a = p.parse_args()
+    if a.stats:
+        st = Stats(); st.snapshot(); time.sleep(1)
+        print(json.dumps(st.snapshot(), indent=1))
+    elif a.info:
+        path = find_device()
+        if not path:
+            sys.exit("no Cryorig screen found (USB 1d6b:0132)")
+        s = Screen(path)
+        print(path, *s.request("POST", "conn"))
+        s.close()
+    else:
+        run(a.seconds)
+
+if __name__ == "__main__":
+    main()

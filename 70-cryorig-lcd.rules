@@ -1,0 +1,2 @@
+# Cryorig AIO LCD (C-FX): let the logged-in user drive the screen.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0132", TAG+="uaccess"

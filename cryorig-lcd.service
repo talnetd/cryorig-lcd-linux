@@ -1,0 +1,11 @@
+[Unit]
+Description=Feed PC stats to the Cryorig AIO LCD screen
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/cryorig-lcd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
